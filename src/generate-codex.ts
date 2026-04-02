@@ -206,9 +206,13 @@ function pad(str: string, len: number): string {
 // Framework Detection
 // ---------------------------------------------------------------------------
 
+type RouteStrategy = 'nextjs' | 'express' | 'ts-rest' | null;
+
 interface FrameworkInfo {
   name: string;
   appDir: string | null;
+  routeStrategy: RouteStrategy;
+  routeDirs: string[];
   libDirs: string[];
   componentDirs: string[];
   hasPrisma: boolean;
@@ -220,6 +224,8 @@ function detectFramework(config: Config, packageRoot: string): FrameworkInfo {
   const info: FrameworkInfo = {
     name: 'generic',
     appDir: null,
+    routeStrategy: null,
+    routeDirs: [],
     libDirs: [],
     componentDirs: [],
     hasPrisma: false,
@@ -227,11 +233,21 @@ function detectFramework(config: Config, packageRoot: string): FrameworkInfo {
     skipDirs: new Set(DEFAULT_SKIP_DIRS),
   };
 
+  // Read package.json dependencies for framework detection
+  let pkgDeps: Record<string, string> = {};
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(packageRoot, 'package.json'), 'utf-8'));
+    pkgDeps = { ...pkg.dependencies, ...pkg.devDependencies };
+  } catch {
+    // no package.json or malformed
+  }
+
   // Detect Next.js
   const nextConfig = ['next.config.js', 'next.config.mjs', 'next.config.ts']
     .find((f) => fs.existsSync(path.join(packageRoot, f)));
   if (nextConfig) {
     info.name = 'nextjs';
+    info.routeStrategy = 'nextjs';
     // app/ directory (App Router)
     if (fs.existsSync(path.join(packageRoot, 'app'))) {
       info.appDir = path.join(packageRoot, 'app');
@@ -239,6 +255,35 @@ function detectFramework(config: Config, packageRoot: string): FrameworkInfo {
     // pages/ directory (Pages Router)
     if (fs.existsSync(path.join(packageRoot, 'pages'))) {
       info.appDir = info.appDir || path.join(packageRoot, 'pages');
+    }
+  }
+
+  // Detect Express / ts-rest (only if not already Next.js)
+  if (!info.routeStrategy) {
+    const hasTsRest = '@ts-rest/core' in pkgDeps || '@ts-rest/express' in pkgDeps;
+    const hasExpress = 'express' in pkgDeps;
+
+    if (hasTsRest) {
+      info.routeStrategy = 'ts-rest';
+      info.name = info.name === 'generic' ? 'express+ts-rest' : info.name;
+    } else if (hasExpress) {
+      info.routeStrategy = 'express';
+      info.name = info.name === 'generic' ? 'express' : info.name;
+    }
+
+    // Find route directories for Express-style apps
+    if (info.routeStrategy === 'express' || info.routeStrategy === 'ts-rest') {
+      const routeCandidates = [
+        'routes', 'src/routes', 'src/api', 'api',
+        'src/controllers', 'controllers',
+        'src/router', 'router',
+      ];
+      for (const dir of routeCandidates) {
+        const fullPath = path.join(packageRoot, dir);
+        if (fs.existsSync(fullPath)) {
+          info.routeDirs.push(fullPath);
+        }
+      }
     }
   }
 
@@ -312,25 +357,37 @@ function findDirsNamed(base: string, targetName: string): string[] {
 // 1. routes.md -- API Routes
 // ---------------------------------------------------------------------------
 
-function generateRoutes(framework: FrameworkInfo): string | null {
-  if (!framework.appDir) return null;
+interface RouteInfo {
+  route: string;
+  methods: string[];
+  tags: string[];
+}
+
+const HTTP_METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'];
+
+function detectRouteTags(content: string): string[] {
+  const tags: string[] = [];
+  if (/checkPermissions|createPermissionHandler|withAuth|requireAuth|isAuthenticated|passport\.authenticate/.test(content)) tags.push('auth');
+  if (/prisma|db\.|database|\.query\(|\.findOne|\.findMany/i.test(content)) tags.push('db');
+  if (/cache|redis/i.test(content)) tags.push('cache');
+  if (/upload|multer|formidable/i.test(content)) tags.push('upload');
+  return tags;
+}
+
+// --- Next.js App Router routes ---
+
+function extractNextjsRoutes(framework: FrameworkInfo): RouteInfo[] {
+  if (!framework.appDir) return [];
 
   const apiDir = path.join(framework.appDir, 'api');
-  if (!fs.existsSync(apiDir)) return null;
+  if (!fs.existsSync(apiDir)) return [];
 
   const routeFiles = walk(apiDir, ['route.ts', 'route.js'], framework.skipDirs);
-  if (routeFiles.length === 0) return null;
+  if (routeFiles.length === 0) return [];
 
-  const HTTP_METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'];
   const HTTP_METHOD_REGEXES = new Map<string, RegExp>(
     HTTP_METHODS.map((m) => [m, new RegExp(`export\\s+(async\\s+)?function\\s+${m}\\b`)])
   );
-
-  interface RouteInfo {
-    route: string;
-    methods: string[];
-    tags: string[];
-  }
 
   const routes: RouteInfo[] = [];
 
@@ -348,21 +405,289 @@ function generateRoutes(framework: FrameworkInfo): string | null {
     }
     if (methods.length === 0) continue;
 
-    // Detect common patterns
-    const tags: string[] = [];
-    if (/checkPermissions|createPermissionHandler|withAuth|requireAuth/.test(content)) tags.push('auth');
-    if (/prisma|db\.|database/i.test(content)) tags.push('db');
-    if (/cache|redis/i.test(content)) tags.push('cache');
-
-    routes.push({ route, methods, tags });
+    routes.push({ route, methods, tags: detectRouteTags(content) });
   }
+
+  return routes;
+}
+
+// --- Express routes ---
+
+function extractExpressRoutes(framework: FrameworkInfo, packageRoot: string): RouteInfo[] {
+  // Scan route dirs + common entry points for route definitions
+  const filesToScan: string[] = [];
+
+  for (const dir of framework.routeDirs) {
+    filesToScan.push(...walk(dir, ['.ts', '.js'], framework.skipDirs));
+  }
+
+  // Also check common entry files for app.use() mounts and inline routes
+  const entryFiles = ['app.ts', 'app.js', 'server.ts', 'server.js', 'index.ts', 'index.js',
+    'src/app.ts', 'src/app.js', 'src/server.ts', 'src/server.js', 'src/index.ts', 'src/index.js'];
+  for (const f of entryFiles) {
+    const full = path.join(packageRoot, f);
+    if (fs.existsSync(full) && !filesToScan.includes(full)) {
+      filesToScan.push(full);
+    }
+  }
+
+  if (filesToScan.length === 0) return [];
+
+  // Regex for app.get('/path', ...) or router.get('/path', ...)
+  const methodCallRegex = /\b(?:app|router|api)\.(get|post|put|delete|patch|all)\s*\(\s*['"`]([^'"`]+)['"`]/gi;
+
+  // Regex for app.route('/path') start and chained .method() calls
+  const routeStartRegex = /\.route\s*\(\s*['"`]([^'"`]+)['"`]\s*\)/;
+  const chainedMethodRegex = /^\s*\.(get|post|put|delete|patch)\s*\(/i;
+
+  // Regex for app.use('/prefix', router) — to resolve prefixes
+  const mountRegex = /\b(?:app|api)\s*\.use\s*\(\s*['"`]([^'"`]+)['"`]\s*,\s*(\w+)/g;
+
+  // First pass: collect mount prefixes from entry files
+  const mountPrefixes = new Map<string, string>(); // routerVarName -> prefix
+  for (const file of filesToScan) {
+    const content = readFileSafe(file);
+    if (!content) continue;
+    let m;
+    while ((m = mountRegex.exec(content)) !== null) {
+      mountPrefixes.set(m[2], m[1]);
+    }
+    mountRegex.lastIndex = 0;
+  }
+
+  const routes: RouteInfo[] = [];
+  const seen = new Set<string>();
+
+  for (const file of filesToScan) {
+    const content = readFileSafe(file);
+    if (!content) continue;
+
+    const tags = detectRouteTags(content);
+
+    // Detect if this file defines a router and what prefix it might be mounted at
+    const isRouter = /express\.Router\(\)|Router\(\)/.test(content);
+    let filePrefix = '';
+    if (isRouter) {
+      // Try to match this file's router export to a mount prefix
+      const baseName = path.basename(file).replace(/\.[jt]sx?$/, '');
+      // Check common patterns: const usersRouter = ...; app.use('/users', usersRouter)
+      for (const [varName, prefix] of mountPrefixes) {
+        if (varName.toLowerCase().includes(baseName.toLowerCase()) ||
+            baseName.toLowerCase().includes(varName.toLowerCase().replace('router', '').replace('routes', ''))) {
+          filePrefix = prefix.replace(/\/$/, '');
+          break;
+        }
+      }
+      // Fallback: infer prefix from directory/file name, but only if routes
+      // in the file look relative (e.g. '/', '/:id') rather than absolute ('/api/users')
+      if (!filePrefix) {
+        // Check if routes in this file already have multi-segment paths
+        const routePaths = [...content.matchAll(/\.(get|post|put|delete|patch)\s*\(\s*['"`]([^'"`]+)['"`]/gi)]
+          .map((m) => m[2]);
+        const hasAbsolutePaths = routePaths.some((p) => p.split('/').filter(Boolean).length > 1);
+
+        if (!hasAbsolutePaths) {
+          const relPath = path.relative(packageRoot, file);
+          const parts = relPath.replace(/\.[jt]sx?$/, '').split(path.sep);
+          const meaningful = parts.filter((p) =>
+            !['src', 'routes', 'api', 'controllers', 'router', 'index'].includes(p)
+          );
+          if (meaningful.length > 0) {
+            const candidate = '/' + meaningful.join('/');
+            // Don't add prefix if routes already start with the same segment
+            const alreadyPrefixed = routePaths.some((p) =>
+              p.toLowerCase().startsWith(candidate.toLowerCase())
+            );
+            if (!alreadyPrefixed) {
+              filePrefix = candidate;
+            }
+          }
+        }
+      }
+    }
+
+    // Extract method calls: router.get('/path', ...)
+    let match;
+    while ((match = methodCallRegex.exec(content)) !== null) {
+      const method = match[1].toUpperCase();
+      const routePath = match[2];
+      if (method === 'ALL') continue; // skip middleware-style .all()
+
+      const fullRoute = filePrefix + (routePath.startsWith('/') ? routePath : '/' + routePath);
+      const key = `${method}:${fullRoute}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      // Merge with existing route at same path
+      const existing = routes.find((r) => r.route === fullRoute);
+      if (existing) {
+        if (!existing.methods.includes(method)) existing.methods.push(method);
+        for (const t of tags) { if (!existing.tags.includes(t)) existing.tags.push(t); }
+      } else {
+        routes.push({ route: fullRoute, methods: [method], tags: [...tags] });
+      }
+    }
+    methodCallRegex.lastIndex = 0;
+
+    // Extract route chains: app.route('/path').get(...).post(...)
+    // Parse line-by-line to handle multi-line chains with nested parens
+    const contentLines = content.split('\n');
+    let currentChainPath: string | null = null;
+    let chainMethods: string[] = [];
+
+    for (const line of contentLines) {
+      const routeStart = line.match(routeStartRegex);
+      if (routeStart) {
+        // Emit previous chain if any
+        if (currentChainPath && chainMethods.length > 0) {
+          const fullRoute = filePrefix + (currentChainPath.startsWith('/') ? currentChainPath : '/' + currentChainPath);
+          const existing = routes.find((r) => r.route === fullRoute);
+          if (existing) {
+            for (const m of chainMethods) { if (!existing.methods.includes(m)) existing.methods.push(m); }
+          } else {
+            routes.push({ route: fullRoute, methods: [...chainMethods], tags: [...tags] });
+          }
+        }
+        currentChainPath = routeStart[1];
+        chainMethods = [];
+        // Check if the .route() line itself also has a chained method
+        const sameLineMethod = line.match(/\.route\s*\([^)]+\)\s*\.(get|post|put|delete|patch)\s*\(/i);
+        if (sameLineMethod) chainMethods.push(sameLineMethod[1].toUpperCase());
+      } else if (currentChainPath) {
+        const chainedMethod = line.match(chainedMethodRegex);
+        if (chainedMethod) {
+          chainMethods.push(chainedMethod[1].toUpperCase());
+        } else if (!/^\s*\./.test(line) && line.trim() !== '' && !/^\s*\)/.test(line)) {
+          // Chain ended — emit
+          if (chainMethods.length > 0) {
+            const fullRoute = filePrefix + (currentChainPath.startsWith('/') ? currentChainPath : '/' + currentChainPath);
+            const existing = routes.find((r) => r.route === fullRoute);
+            if (existing) {
+              for (const m of chainMethods) { if (!existing.methods.includes(m)) existing.methods.push(m); }
+            } else {
+              routes.push({ route: fullRoute, methods: [...chainMethods], tags: [...tags] });
+            }
+          }
+          currentChainPath = null;
+          chainMethods = [];
+        }
+      }
+    }
+    // Emit final chain if file ends during a chain
+    if (currentChainPath && chainMethods.length > 0) {
+      const fullRoute = filePrefix + (currentChainPath.startsWith('/') ? currentChainPath : '/' + currentChainPath);
+      const existing = routes.find((r) => r.route === fullRoute);
+      if (existing) {
+        for (const m of chainMethods) { if (!existing.methods.includes(m)) existing.methods.push(m); }
+      } else {
+        routes.push({ route: fullRoute, methods: [...chainMethods], tags: [...tags] });
+      }
+    }
+  }
+
+  return routes;
+}
+
+// --- ts-rest contract routes ---
+
+function extractTsRestRoutes(framework: FrameworkInfo, packageRoot: string): RouteInfo[] {
+  // Scan route dirs + src for contract definitions
+  const filesToScan: string[] = [];
+
+  for (const dir of framework.routeDirs) {
+    filesToScan.push(...walk(dir, ['.ts', '.js'], framework.skipDirs));
+  }
+
+  // Also scan common locations for contracts
+  const contractDirs = ['contracts', 'src/contracts', 'src/api', 'api', 'src/lib', 'lib', 'src'];
+  for (const dir of contractDirs) {
+    const fullPath = path.join(packageRoot, dir);
+    if (fs.existsSync(fullPath)) {
+      const files = walk(fullPath, ['.ts', '.js'], framework.skipDirs);
+      for (const f of files) {
+        if (!filesToScan.includes(f)) filesToScan.push(f);
+      }
+    }
+  }
+
+  if (filesToScan.length === 0) return [];
+
+  // Match ts-rest contract entries with method and path properties
+  // Patterns:
+  //   method: 'GET',   path: '/posts',
+  //   method: 'POST',  path: '/posts/:id',
+  const contractBlockRegex = /\b(?:method|path)\s*:\s*['"`](GET|POST|PUT|DELETE|PATCH|[^'"`]+)['"`]/g;
+
+  const routes: RouteInfo[] = [];
+  const seen = new Set<string>();
+
+  for (const file of filesToScan) {
+    const content = readFileSafe(file);
+    if (!content) continue;
+
+    // Skip files that don't look like ts-rest contracts
+    if (!content.includes('method') || !content.includes('path')) continue;
+    if (!/c\.router|initContract|@ts-rest/.test(content)) continue;
+
+    const tags = detectRouteTags(content);
+
+    // Extract method/path pairs by finding them near each other in the source
+    // We look for blocks that have both method: and path: properties
+    const lines = content.split('\n');
+    let currentMethod: string | null = null;
+    let currentPath: string | null = null;
+
+    for (const line of lines) {
+      const methodMatch = line.match(/\bmethod\s*:\s*['"`](GET|POST|PUT|DELETE|PATCH)['"`]/);
+      if (methodMatch) {
+        currentMethod = methodMatch[1];
+      }
+
+      const pathMatch = line.match(/\bpath\s*:\s*['"`]([^'"`]+)['"`]/);
+      if (pathMatch) {
+        currentPath = pathMatch[1];
+      }
+
+      // When we have both, emit a route
+      if (currentMethod && currentPath) {
+        const key = `${currentMethod}:${currentPath}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          const existing = routes.find((r) => r.route === currentPath);
+          if (existing) {
+            if (!existing.methods.includes(currentMethod)) existing.methods.push(currentMethod);
+          } else {
+            routes.push({ route: currentPath, methods: [currentMethod], tags: [...tags] });
+          }
+        }
+        currentMethod = null;
+        currentPath = null;
+      }
+
+      // Reset on block boundaries (closing brace at low indent = new contract entry)
+      if (/^\s{0,4}\}/.test(line)) {
+        currentMethod = null;
+        currentPath = null;
+      }
+    }
+  }
+
+  return routes;
+}
+
+// --- Route formatting (shared across all strategies) ---
+
+function formatRoutes(routes: RouteInfo[]): string | null {
+  if (routes.length === 0) return null;
 
   routes.sort((a, b) => a.route.localeCompare(b.route));
 
   // Group by top-level segment
   const groups = new Map<string, RouteInfo[]>();
   for (const r of routes) {
-    const seg = r.route.split('/')[2] || 'root';
+    // Use first meaningful path segment as group
+    const segments = r.route.split('/').filter(Boolean);
+    const seg = segments[0] || 'root';
     if (!groups.has(seg)) groups.set(seg, []);
     groups.get(seg)!.push(r);
   }
@@ -410,6 +735,41 @@ function generateRoutes(framework: FrameworkInfo): string | null {
   }
 
   return lines.join('\n');
+}
+
+function generateRoutes(framework: FrameworkInfo, packageRoot: string): string | null {
+  let routes: RouteInfo[] = [];
+
+  switch (framework.routeStrategy) {
+    case 'nextjs':
+      routes = extractNextjsRoutes(framework);
+      break;
+    case 'express':
+      routes = extractExpressRoutes(framework, packageRoot);
+      break;
+    case 'ts-rest':
+      // ts-rest apps often also have plain Express routes, try both
+      routes = [
+        ...extractTsRestRoutes(framework, packageRoot),
+        ...extractExpressRoutes(framework, packageRoot),
+      ];
+      break;
+    default:
+      // Try Express extraction as a fallback for unknown frameworks
+      routes = extractExpressRoutes(framework, packageRoot);
+      break;
+  }
+
+  // Deduplicate routes that appear from multiple extractors
+  const seen = new Set<string>();
+  routes = routes.filter((r) => {
+    const key = `${r.methods.sort().join(',')}:${r.route}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+
+  return formatRoutes(routes);
 }
 
 // ---------------------------------------------------------------------------
@@ -967,7 +1327,7 @@ function runForPackage(config: Config, packageRoot: string, outputPath: string):
   }
 
   const generators: [string, () => string | null][] = [
-    ['routes.md', () => generateRoutes(framework)],
+    ['routes.md', () => generateRoutes(framework, packageRoot)],
     ['pages.md', () => generatePages(framework)],
     ['lib.md', () => generateLib(framework, config, packageRoot)],
     ['schema.md', () => generateSchema(framework)],
